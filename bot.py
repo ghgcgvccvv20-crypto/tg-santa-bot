@@ -17,7 +17,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 # НАСТРОЙКИ БОТА И СИСТЕМНЫЕ ПАРАМЕТРЫ
 # =====================================================================
 BOT_TOKEN = "9194771069:AAH29ictycBEGNc3hwyIj19DcvLawuCeR1o"  # <-- Ваш актуальный токен
-ADMIN_PASSWORD = "9892"                                         # <-- Секретный код супер-админа (создателя бота)
+ADMIN_PASSWORD = "3729"                                         # <-- Секретный код супер-админа (создателя бота)
 RENDER_URL = "https://tg-santa-bot.onrender.com"                # <-- Ссылка на ваш сервис на Render
 DB_PATH = "santa.db"                                            # <-- Путь к базе данных SQLite
 
