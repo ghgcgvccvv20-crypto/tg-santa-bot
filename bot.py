@@ -17,7 +17,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 # НАСТРОЙКИ БОТА И СИСТЕМНЫЕ ПАРАМЕТРЫ
 # =====================================================================
 BOT_TOKEN = "9194771069:AAH29ictycBEGNc3hwyIj19DcvLawuCeR1o"  # <-- Ваш актуальный токен
-ADMIN_PASSWORD = "3729"                                         # <-- Секретный код супер-админа (создателя бота)
+ADMIN_PASSWORD = "9892"                                         # <-- Секретный код супер-админа (создателя бота)
 RENDER_URL = "https://tg-santa-bot.onrender.com"                # <-- Ссылка на ваш сервис на Render
 DB_PATH = "santa.db"                                            # <-- Путь к базе данных SQLite
 
@@ -84,9 +84,16 @@ class GroupAdminStates(StatesGroup):
 # =====================================================================
 # РАБОТА С БАЗОЙ ДАННЫХ (SQLite)
 # =====================================================================
+def open_db():
+    """Открывает соединение с SQLite с защитой от блокировок."""
+    return aiosqlite.connect(DB_PATH, timeout=30.0)
+
+
 async def init_db():
     """Инициализация базы данных, создание таблиц участников, групп и настроек"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA synchronous=NORMAL;")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -118,6 +125,23 @@ async def init_db():
                 value TEXT
             )
         """)
+
+        # Безопасное добавление колонок при обновлении старой схемы БД
+        async with db.execute("PRAGMA table_info(groups_meta)") as cursor:
+            existing_cols = {row[1] for row in await cursor.fetchall()}
+
+        migrations = [
+            ("pin_code", "ALTER TABLE groups_meta ADD COLUMN pin_code TEXT"),
+            ("budget", "ALTER TABLE groups_meta ADD COLUMN budget TEXT DEFAULT 'Не установлен'"),
+            ("draw_time", "ALTER TABLE groups_meta ADD COLUMN draw_time TEXT DEFAULT ''"),
+            ("reveal_time", "ALTER TABLE groups_meta ADD COLUMN reveal_time TEXT DEFAULT ''"),
+            ("draw_done", "ALTER TABLE groups_meta ADD COLUMN draw_done INTEGER DEFAULT 0"),
+            ("reveal_done", "ALTER TABLE groups_meta ADD COLUMN reveal_done INTEGER DEFAULT 0"),
+        ]
+        for col_name, sql in migrations:
+            if col_name not in existing_cols:
+                await db.execute(sql)
+
         await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('budget', 'Не установлен')")
         await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('draw_done', '0')")
         await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('reveal_done', '0')")
@@ -127,14 +151,14 @@ async def init_db():
 
 
 async def get_setting(key: str) -> str:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cursor:
             row = await cursor.fetchone()
             return row[0] if row else ""
 
 
 async def set_setting(key: str, value: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
         await db.commit()
 
@@ -151,7 +175,7 @@ def main_menu_kb(is_group_creator: bool = False):
     ]
     if is_group_creator:
         kb.append([InlineKeyboardButton(text="👑 Управление моей группой", callback_data="group_admin_menu")])
-    kb.append([InlineKeyboardButton(text="⚙️ Админ-панель создателя (9892)", callback_data="admin_enter")])
+    kb.append([InlineKeyboardButton(text="⚙️ Админ-панель создателя (0)", callback_data="admin_enter")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
@@ -214,6 +238,14 @@ def consent_kb():
     ])
 
 
+async def safe_edit_or_send(callback: types.CallbackQuery, text: str, reply_markup=None, parse_mode="HTML"):
+    """Безопасно редактирует сообщение или отправляет новое при ошибке редактирования."""
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+    except Exception:
+        await callback.message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+
 # =====================================================================
 # ФОНОВЫЕ ЗАДАЧИ (ПИНГ И РАССЫЛКА)
 # =====================================================================
@@ -233,7 +265,7 @@ async def daily_horoscope_broadcast():
     if today.month == 1 and today.day > 2:
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id, zodiac FROM users WHERE consent_mailing = 1 AND zodiac IS NOT NULL") as cursor:
             users = await cursor.fetchall()
 
@@ -255,7 +287,7 @@ async def daily_horoscope_broadcast():
 # =====================================================================
 async def perform_group_draw(g_code: str) -> tuple[bool, str]:
     """Жеребьевка для конкретной группы"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id, fio, wishlist, address FROM users WHERE group_code = ?", (g_code,)) as cursor:
             g_users = await cursor.fetchall()
 
@@ -303,7 +335,7 @@ async def perform_group_draw(g_code: str) -> tuple[bool, str]:
 
 async def perform_group_reveal(g_code: str) -> tuple[bool, str]:
     """Вскрытие карт для конкретной группы"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id, fio, target_id FROM users WHERE group_code = ?", (g_code,)) as cursor:
             users = await cursor.fetchall()
 
@@ -323,7 +355,7 @@ async def perform_group_reveal(g_code: str) -> tuple[bool, str]:
         except Exception as e:
             logging.error(f"Ошибка вскрытия для {u_id}: {e}")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("UPDATE groups_meta SET reveal_done = 1 WHERE group_code = ?", (g_code,))
         await db.commit()
 
@@ -332,7 +364,7 @@ async def perform_group_reveal(g_code: str) -> tuple[bool, str]:
 
 async def perform_draw() -> tuple[bool, str]:
     """Глобальная жеребьевка для всех групп сразу"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta") as cursor:
             g_rows = await cursor.fetchall()
 
@@ -348,7 +380,7 @@ async def perform_draw() -> tuple[bool, str]:
 
 async def perform_reveal() -> tuple[bool, str]:
     """Глобальное вскрытие карт для всех групп сразу"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta") as cursor:
             g_rows = await cursor.fetchall()
 
@@ -362,8 +394,7 @@ async def perform_reveal() -> tuple[bool, str]:
 async def check_schedules():
     """Проверка таймеров (глобальных и персональных у каждой группы)"""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    
-    # Проверка глобальных
+
     draw_time = await get_setting("draw_time")
     draw_done = await get_setting("draw_done")
     if draw_time and draw_done == "0" and now_str >= draw_time:
@@ -374,8 +405,7 @@ async def check_schedules():
     if reveal_time and reveal_done == "0" and now_str >= reveal_time:
         await perform_reveal()
 
-    # Проверка персональных таймеров групп
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code, draw_time, reveal_time, draw_done, reveal_done FROM groups_meta") as cursor:
             groups = await cursor.fetchall()
 
@@ -388,7 +418,7 @@ async def check_schedules():
 
 async def check_is_creator(user_id: int) -> bool:
     """Проверяет, является ли пользователь создателем какой-либо группы"""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT 1 FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             return await cursor.fetchone() is not None
 
@@ -412,28 +442,22 @@ async def cmd_start(message: types.Message, state: FSMContext):
 async def cb_back_main(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     is_creator = await check_is_creator(callback.from_user.id)
-    try:
-        await callback.message.edit_text(
-            "🎄 <b>Главное меню «Тайного Санты»</b>",
-            reply_markup=main_menu_kb(is_creator),
-            parse_mode="HTML"
-        )
-    except Exception:
-        await callback.message.answer(
-            "🎄 <b>Главное меню «Тайного Санты»</b>",
-            reply_markup=main_menu_kb(is_creator),
-            parse_mode="HTML"
-        )
+    await safe_edit_or_send(
+        callback,
+        "🎄 <b>Главное меню «Тайного Санты»</b>",
+        reply_markup=main_menu_kb(is_creator),
+        parse_mode="HTML"
+    )
     await callback.answer()
 
 
 @dp.callback_query(F.data == "show_budget")
 async def cb_show_budget(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM users WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
-        
+
         budget = "Не установлен"
         if row and row[0]:
             async with db.execute("SELECT budget FROM groups_meta WHERE group_code = ?", (row[0],)) as cur2:
@@ -450,7 +474,7 @@ async def cb_show_budget(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "my_today_horoscope")
 async def cb_my_today_horoscope(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT zodiac FROM users WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
 
@@ -495,7 +519,8 @@ async def process_fio(message: types.Message, state: FSMContext):
 async def cb_group_create_new(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(RegStates.waiting_new_group_code)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         "📝 Введите <b>название (код) для вашей новой группы</b> (например, <code>офис2026</code>):",
         reply_markup=kb,
         parse_mode="HTML"
@@ -506,7 +531,7 @@ async def cb_group_create_new(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(RegStates.waiting_new_group_code)
 async def process_new_group_code(message: types.Message, state: FSMContext):
     g_code = message.text.strip()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT 1 FROM groups_meta WHERE group_code = ?", (g_code,)) as cursor:
             exists = await cursor.fetchone()
 
@@ -532,7 +557,7 @@ async def process_new_group_pin(message: types.Message, state: FSMContext):
     g_code = data["group_code"]
     user_id = message.from_user.id
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute(
             "INSERT OR REPLACE INTO groups_meta (group_code, creator_id, pin_code) VALUES (?, ?, ?)",
             (g_code, user_id, pin)
@@ -553,7 +578,8 @@ async def process_new_group_pin(message: types.Message, state: FSMContext):
 async def cb_group_join_existing(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(RegStates.waiting_join_group_code)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         "🔑 Введите <b>название группы</b>, в которую хотите вступить:",
         reply_markup=kb,
         parse_mode="HTML"
@@ -564,7 +590,7 @@ async def cb_group_join_existing(callback: types.CallbackQuery, state: FSMContex
 @dp.message(RegStates.waiting_join_group_code)
 async def process_join_group_code(message: types.Message, state: FSMContext):
     g_code = message.text.strip()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT pin_code FROM groups_meta WHERE group_code = ?", (g_code,)) as cursor:
             row = await cursor.fetchone()
 
@@ -599,7 +625,7 @@ async def process_wishlist(message: types.Message, state: FSMContext):
     await state.update_data(wishlist=message.text.strip())
     await state.set_state(RegStates.waiting_address)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
-    await message.answer("4️⃣ Укажите <b>адрес пункта выдачи</b> и телефон:", reply_markup=kb, parse_mode="HTML")
+    await message.answer("4️⃣ Укажите <b>адрес пункта выдачи</b>:", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.message(RegStates.waiting_address)
@@ -614,7 +640,8 @@ async def process_zodiac(callback: types.CallbackQuery, state: FSMContext):
     zodiac = callback.data.split("_", 1)[1]
     await state.update_data(zodiac=zodiac)
     await state.set_state(RegStates.waiting_consent)
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         f"Вы выбрали знак: <b>{zodiac}</b>\n\n6️⃣ Хотите получать <b>ежедневный новогодний гороскоп</b>?",
         reply_markup=consent_kb(),
         parse_mode="HTML"
@@ -628,9 +655,21 @@ async def process_consent(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     user_id = callback.from_user.id
     username = callback.from_user.username or ""
-    g_code = data["group_code"]
+    g_code = data.get("group_code")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not g_code:
+        await state.clear()
+        is_creator = await check_is_creator(user_id)
+        await safe_edit_or_send(
+            callback,
+            "⚠️ Сессия регистрации сбросилась. Пожалуйста, начните регистрацию заново.",
+            reply_markup=main_menu_kb(is_creator),
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    async with open_db() as db:
         await db.execute("""
             INSERT INTO users (user_id, username, fio, group_code, wishlist, address, zodiac, consent_mailing)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -647,17 +686,19 @@ async def process_consent(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     is_creator = await check_is_creator(user_id)
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         "✅ <b>Анкета сохранена!</b>\nВы в группе: <code>" + g_code + "</code>.",
         reply_markup=main_menu_kb(is_creator),
         parse_mode="HTML"
     )
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "my_info")
 async def cb_my_info(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT fio, group_code, wishlist, address, zodiac, target_id FROM users WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
 
@@ -688,7 +729,7 @@ async def cb_my_info(callback: types.CallbackQuery):
             text += "\n⏳ <i>Жеребьевка еще не проводилась.</i>"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -698,15 +739,16 @@ async def cb_my_info(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "group_admin_menu")
 async def cb_group_admin_menu(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code, pin_code, budget, draw_time, reveal_time FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
     if not row:
         await callback.answer("Вы не создатель группы.", show_alert=True)
         return
-    
+
     g_code, pin, budget, d_time, r_time = row
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         f"👑 <b>Управление вашей группой:</b> <code>{g_code}</code>\n"
         f"🔑 Пин-код: <code>{pin}</code>\n"
         f"💰 Бюджет: <code>{budget}</code>\n"
@@ -721,7 +763,7 @@ async def cb_group_admin_menu(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "g_admin_list")
 async def cb_g_admin_list(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if not g_row:
@@ -740,16 +782,20 @@ async def cb_g_admin_list(callback: types.CallbackQuery):
         lines.append(f"{i}. <b>{fio}</b> {tag}{target_str}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")]])
-    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
-# Управление бюджетом группы создателем
 @dp.callback_query(F.data == "g_admin_budget")
 async def cb_g_admin_budget(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(GroupAdminStates.waiting_budget)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")]])
-    await callback.message.edit_text("💰 Введите новый лимит бюджета для вашей группы (например: <code>до 1500 руб.</code>):", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(
+        callback,
+        "💰 Введите новый лимит бюджета для вашей группы (например: <code>до 1500 руб.</code>):",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
     await callback.answer()
 
 
@@ -759,7 +805,7 @@ async def process_g_admin_budget(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     await state.clear()
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if not g_row:
@@ -770,15 +816,15 @@ async def process_g_admin_budget(message: types.Message, state: FSMContext):
         await db.commit()
 
     is_creator = await check_is_creator(user_id)
-    await message.answer(f"✅ Бюджет для группы <b>{g_code}</b> успешно обновлен: {new_budget}", reply_markup=main_menu_kb(is_creator))
+    await message.answer(f"✅ Бюджет для группы <b>{g_code}</b> успешно обновлен: {new_budget}", reply_markup=main_menu_kb(is_creator), parse_mode="HTML")
 
 
-# Персональные таймеры группы
 @dp.callback_query(F.data == "g_admin_timers")
 async def cb_g_admin_timers(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(GroupAdminStates.waiting_draw_time)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")]])
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         "⏰ Введите дату и время жеребьевки <b>для вашей группы</b> в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code> (или напишите <code>пропустить</code>):",
         reply_markup=kb,
         parse_mode="HTML"
@@ -790,7 +836,7 @@ async def cb_g_admin_timers(callback: types.CallbackQuery, state: FSMContext):
 async def process_g_draw_time(message: types.Message, state: FSMContext):
     val = message.text.strip()
     user_id = message.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if g_row and val.lower() != "пропустить":
@@ -805,7 +851,7 @@ async def process_g_draw_time(message: types.Message, state: FSMContext):
 async def process_g_reveal_time(message: types.Message, state: FSMContext):
     val = message.text.strip()
     user_id = message.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if g_row and val.lower() != "пропустить":
@@ -821,7 +867,12 @@ async def process_g_reveal_time(message: types.Message, state: FSMContext):
 async def cb_g_admin_broadcast(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(GroupAdminStates.waiting_broadcast)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")]])
-    await callback.message.edit_text("📢 Введите текст сообщения для рассылки участникам <b>только вашей группы</b>:", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(
+        callback,
+        "📢 Введите текст сообщения для рассылки участникам <b>только вашей группы</b>:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
     await callback.answer()
 
 
@@ -831,7 +882,7 @@ async def process_g_broadcast(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     await state.clear()
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if not g_row:
@@ -857,33 +908,33 @@ async def process_g_broadcast(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "g_admin_draw_now")
 async def cb_g_admin_draw_now(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
     if not g_row:
         await callback.answer("Группа не найдена.", show_alert=True)
         return
-    ok, msg = await perform_group_draw(g_row[0])
+    _, msg = await perform_group_draw(g_row[0])
     await callback.answer(msg, show_alert=True)
 
 
 @dp.callback_query(F.data == "g_admin_reveal_now")
 async def cb_g_admin_reveal_now(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
     if not g_row:
         await callback.answer("Группа не найдена.", show_alert=True)
         return
-    ok, msg = await perform_group_reveal(g_row[0])
+    _, msg = await perform_group_reveal(g_row[0])
     await callback.answer(msg, show_alert=True)
 
 
 @dp.callback_query(F.data == "g_admin_delete")
 async def cb_g_admin_delete(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT group_code FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
             g_row = await cursor.fetchone()
         if not g_row:
@@ -904,7 +955,8 @@ async def cb_g_admin_delete(callback: types.CallbackQuery):
         except Exception:
             pass
 
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         f"🗑 Группа <b>{g_code}</b> и ее участники успешно удалены!",
         reply_markup=main_menu_kb(False),
         parse_mode="HTML"
@@ -919,7 +971,7 @@ async def cb_g_admin_delete(callback: types.CallbackQuery):
 async def cb_admin_enter(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.waiting_password)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
-    await callback.message.edit_text("🔐 Введите <b>секретный код создателя бота</b>:", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "🔐 Введите <b>секретный код создателя бота</b>:", reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -935,7 +987,7 @@ async def process_admin_password(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "admin_list")
 async def cb_admin_list(callback: types.CallbackQuery):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id, username, fio, group_code, target_id FROM users") as cursor:
             users = await cursor.fetchall()
 
@@ -951,7 +1003,7 @@ async def cb_admin_list(callback: types.CallbackQuery):
         lines.append(f"{i}. <b>{fio}</b> [Группа: <code>{gcode}</code>] {tag}{target_str}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
-    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -959,14 +1011,14 @@ async def cb_admin_list(callback: types.CallbackQuery):
 async def cb_admin_budget(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.waiting_budget)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
-    await callback.message.edit_text("💰 Введите новый глобальный лимит бюджета:", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "💰 Введите новый глобальный лимит бюджета:", reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
 @dp.callback_query(F.data == "admin_enter_back")
 async def cb_admin_enter_back(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.edit_text("⚙️ <b>Панель создателя бота успешно открыта</b>", reply_markup=admin_kb(), parse_mode="HTML")
+    await safe_edit_or_send(callback, "⚙️ <b>Панель создателя бота успешно открыта</b>", reply_markup=admin_kb(), parse_mode="HTML")
     await callback.answer()
 
 
@@ -981,7 +1033,7 @@ async def process_admin_budget(message: types.Message, state: FSMContext):
 async def cb_admin_broadcast(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.waiting_broadcast)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
-    await callback.message.edit_text("📢 Введите текст рассылки для <b>абсолютно всех участников</b>:", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "📢 Введите текст рассылки для <b>абсолютно всех участников</b>:", reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -989,7 +1041,7 @@ async def cb_admin_broadcast(callback: types.CallbackQuery, state: FSMContext):
 async def process_admin_broadcast(message: types.Message, state: FSMContext):
     text = message.text
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id FROM users") as cursor:
             users = await cursor.fetchall()
 
@@ -1006,13 +1058,13 @@ async def process_admin_broadcast(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "admin_draw_now")
 async def cb_admin_draw_now(callback: types.CallbackQuery):
-    ok, msg = await perform_draw()
+    _, msg = await perform_draw()
     await callback.answer(msg, show_alert=True)
 
 
 @dp.callback_query(F.data == "admin_reveal_now")
 async def cb_admin_reveal_now(callback: types.CallbackQuery):
-    ok, msg = await perform_reveal()
+    _, msg = await perform_reveal()
     await callback.answer(msg, show_alert=True)
 
 
@@ -1022,7 +1074,8 @@ async def cb_admin_timers(callback: types.CallbackQuery, state: FSMContext):
     r_time = await get_setting("reveal_time") or "не задано"
     await state.set_state(AdminStates.waiting_draw_time)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
-    await callback.message.edit_text(
+    await safe_edit_or_send(
+        callback,
         f"⏰ <b>Глобальные таймеры (UTC):</b>\n• Жеребьевка: <code>{d_time}</code>\n• Вскрытие: <code>{r_time}</code>\n\nВведите дату и время жеребьевки в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>:",
         reply_markup=kb,
         parse_mode="HTML"
@@ -1061,7 +1114,7 @@ async def cb_admin_backup(callback: types.CallbackQuery):
 async def cb_admin_restore(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdminStates.waiting_db_file)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
-    await callback.message.edit_text("📤 Отправьте файл <code>santa.db</code> для восстановления:", reply_markup=kb, parse_mode="HTML")
+    await safe_edit_or_send(callback, "📤 Отправьте файл <code>santa.db</code> для восстановления:", reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
@@ -1069,6 +1122,7 @@ async def cb_admin_restore(callback: types.CallbackQuery, state: FSMContext):
 async def process_restore_file(message: types.Message, state: FSMContext):
     file = await bot.get_file(message.document.file_id)
     await bot.download_file(file.file_path, DB_PATH)
+    await init_db()
     await state.clear()
     await message.answer("✅ База данных восстановлена!", reply_markup=admin_kb())
 
@@ -1096,12 +1150,12 @@ async def start_web_server():
 # =====================================================================
 async def main():
     await init_db()
-    
+
     scheduler.add_job(check_schedules, "interval", minutes=1)
     scheduler.add_job(daily_horoscope_broadcast, "cron", hour=9, minute=0)
     scheduler.add_job(self_ping, "interval", minutes=4)
     scheduler.start()
-    
+
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
