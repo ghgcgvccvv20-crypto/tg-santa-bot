@@ -4,7 +4,6 @@ import os
 import random
 from datetime import datetime
 
-import aiosqlite
 from aiohttp import web, ClientSession
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
@@ -12,14 +11,28 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from database import (
+    DB_PATH,
+    check_is_creator,
+    get_setting,
+    get_user,
+    get_user_target_id,
+    init_db,
+    open_db,
+    save_user,
+    set_setting,
+)
 
 # =====================================================================
 # НАСТРОЙКИ БОТА И СИСТЕМНЫЕ ПАРАМЕТРЫ
 # =====================================================================
-BOT_TOKEN = "9194771069:AAH29ictycBEGNc3hwyIj19DcvLawuCeR1o"  # <-- Ваш актуальный токен
-ADMIN_PASSWORD = "9892"                                         # <-- Секретный код супер-админа (создателя бота)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 RENDER_URL = "https://tg-santa-bot.onrender.com"                # <-- Ссылка на ваш сервис на Render
-DB_PATH = "santa.db"                                            # <-- Путь к базе данных SQLite
+if not BOT_TOKEN:
+    raise RuntimeError("Set BOT_TOKEN in the environment before starting the bot.")
+if not ADMIN_PASSWORD:
+    raise RuntimeError("Set ADMIN_PASSWORD in the environment before starting the bot.")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -81,102 +94,42 @@ class GroupAdminStates(StatesGroup):
     waiting_reveal_time = State()
 
 
-# =====================================================================
-# РАБОТА С БАЗОЙ ДАННЫХ (SQLite)
-# =====================================================================
-def open_db():
-    """Открывает соединение с SQLite с защитой от блокировок."""
-    return aiosqlite.connect(DB_PATH, timeout=30.0)
+class UserStates(StatesGroup):
+    waiting_secret_file = State()
 
 
-async def init_db():
-    """Инициализация базы данных, создание таблиц участников, групп и настроек"""
-    async with open_db() as db:
-        await db.execute("PRAGMA journal_mode=WAL;")
-        await db.execute("PRAGMA synchronous=NORMAL;")
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                fio TEXT,
-                group_code TEXT,
-                wishlist TEXT,
-                address TEXT,
-                zodiac TEXT,
-                consent_mailing INTEGER DEFAULT 1,
-                target_id INTEGER
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS groups_meta (
-                group_code TEXT PRIMARY KEY,
-                creator_id INTEGER,
-                pin_code TEXT,
-                budget TEXT DEFAULT 'Не установлен',
-                draw_time TEXT DEFAULT '',
-                reveal_time TEXT DEFAULT '',
-                draw_done INTEGER DEFAULT 0,
-                reveal_done INTEGER DEFAULT 0
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        # Безопасное добавление колонок при обновлении старой схемы БД
-        async with db.execute("PRAGMA table_info(groups_meta)") as cursor:
-            existing_cols = {row[1] for row in await cursor.fetchall()}
-
-        migrations = [
-            ("pin_code", "ALTER TABLE groups_meta ADD COLUMN pin_code TEXT"),
-            ("budget", "ALTER TABLE groups_meta ADD COLUMN budget TEXT DEFAULT 'Не установлен'"),
-            ("draw_time", "ALTER TABLE groups_meta ADD COLUMN draw_time TEXT DEFAULT ''"),
-            ("reveal_time", "ALTER TABLE groups_meta ADD COLUMN reveal_time TEXT DEFAULT ''"),
-            ("draw_done", "ALTER TABLE groups_meta ADD COLUMN draw_done INTEGER DEFAULT 0"),
-            ("reveal_done", "ALTER TABLE groups_meta ADD COLUMN reveal_done INTEGER DEFAULT 0"),
-        ]
-        for col_name, sql in migrations:
-            if col_name not in existing_cols:
-                await db.execute(sql)
-
-        await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('budget', 'Не установлен')")
-        await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('draw_done', '0')")
-        await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('reveal_done', '0')")
-        await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('draw_time', '')")
-        await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('reveal_time', '')")
-        await db.commit()
-
-
-async def get_setting(key: str) -> str:
-    async with open_db() as db:
-        async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cursor:
-            row = await cursor.fetchone()
-            return row[0] if row else ""
-
-
-async def set_setting(key: str, value: str):
-    async with open_db() as db:
-        await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
-        await db.commit()
+class EditProfileStates(StatesGroup):
+    waiting_fio = State()
+    waiting_wishlist = State()
+    waiting_address = State()
+    waiting_zodiac = State()
+    waiting_consent = State()
 
 
 # =====================================================================
 # КЛАВИАТУРЫ И ИНТЕРФЕЙС
 # =====================================================================
-def main_menu_kb(is_group_creator: bool = False):
-    kb = [
-        [InlineKeyboardButton(text="📝 Регистрация / Изменить анкету", callback_data="register")],
+def main_menu_kb(is_group_creator: bool = False, is_registered: bool = False):
+    kb = []
+    if not is_registered:
+        kb.append([InlineKeyboardButton(text="📝 Зарегистрироваться", callback_data="register")])
+    kb.extend([
         [InlineKeyboardButton(text="👤 Моя анкета и подопечный", callback_data="my_info")],
         [InlineKeyboardButton(text="⭐ Мой гороскоп на сегодня", callback_data="my_today_horoscope")],
         [InlineKeyboardButton(text="💰 Узнать бюджет подарка", callback_data="show_budget")],
-    ]
+    ])
     if is_group_creator:
         kb.append([InlineKeyboardButton(text="👑 Управление моей группой", callback_data="group_admin_menu")])
     kb.append([InlineKeyboardButton(text="⚙️ Админ-панель создателя (0)", callback_data="admin_enter")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+async def user_main_menu_kb(user_id: int):
+    user = await get_user(user_id)
+    return main_menu_kb(
+        is_group_creator=await check_is_creator(user_id),
+        is_registered=user is not None,
+    )
 
 
 def group_action_kb():
@@ -416,24 +369,16 @@ async def check_schedules():
             await perform_group_reveal(g_code)
 
 
-async def check_is_creator(user_id: int) -> bool:
-    """Проверяет, является ли пользователь создателем какой-либо группы"""
-    async with open_db() as db:
-        async with db.execute("SELECT 1 FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
-            return await cursor.fetchone() is not None
-
-
 # =====================================================================
 # ХЭНДЛЕРЫ ПОЛЬЗОВАТЕЛЕЙ
 # =====================================================================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
-    is_creator = await check_is_creator(message.from_user.id)
     await message.answer(
         "🎄 <b>Добро пожаловать в праздничную игру «Тайный Санта»!</b>\n\n"
         "Заполни анкету, создай свою группу с пин-кодом или вступи в уже существующую по коду.",
-        reply_markup=main_menu_kb(is_creator),
+        reply_markup=await user_main_menu_kb(message.from_user.id),
         parse_mode="HTML"
     )
 
@@ -441,11 +386,10 @@ async def cmd_start(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    is_creator = await check_is_creator(callback.from_user.id)
     await safe_edit_or_send(
         callback,
         "🎄 <b>Главное меню «Тайного Санты»</b>",
-        reply_markup=main_menu_kb(is_creator),
+        reply_markup=await user_main_menu_kb(callback.from_user.id),
         parse_mode="HTML"
     )
     await callback.answer()
@@ -498,6 +442,10 @@ async def cb_my_today_horoscope(callback: types.CallbackQuery):
 # --- Регистрация ---
 @dp.callback_query(F.data == "register")
 async def cb_register(callback: types.CallbackQuery, state: FSMContext):
+    if await get_user(callback.from_user.id):
+        await callback.answer("Вы уже зарегистрированы. Для изменения анкеты откройте раздел «Моя анкета».", show_alert=True)
+        return
+
     await state.set_state(RegStates.waiting_fio)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
     await callback.message.answer("1️⃣ Введите ваши <b>Фамилию и Имя</b>:", reply_markup=kb, parse_mode="HTML")
@@ -659,51 +607,46 @@ async def process_consent(callback: types.CallbackQuery, state: FSMContext):
 
     if not g_code:
         await state.clear()
-        is_creator = await check_is_creator(user_id)
         await safe_edit_or_send(
             callback,
             "⚠️ Сессия регистрации сбросилась. Пожалуйста, начните регистрацию заново.",
-            reply_markup=main_menu_kb(is_creator),
+            reply_markup=await user_main_menu_kb(user_id),
             parse_mode="HTML"
         )
         await callback.answer()
         return
 
-    async with open_db() as db:
-        await db.execute("""
-            INSERT INTO users (user_id, username, fio, group_code, wishlist, address, zodiac, consent_mailing)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username=excluded.username,
-                fio=excluded.fio,
-                group_code=excluded.group_code,
-                wishlist=excluded.wishlist,
-                address=excluded.address,
-                zodiac=excluded.zodiac,
-                consent_mailing=excluded.consent_mailing
-        """, (user_id, username, data["fio"], g_code, data["wishlist"], data["address"], data["zodiac"], consent))
-        await db.commit()
+    await save_user(user_id, username, data, consent)
 
     await state.clear()
-    is_creator = await check_is_creator(user_id)
     await safe_edit_or_send(
         callback,
         "✅ <b>Анкета сохранена!</b>\nВы в группе: <code>" + g_code + "</code>.",
-        reply_markup=main_menu_kb(is_creator),
+        reply_markup=await user_main_menu_kb(user_id),
         parse_mode="HTML"
     )
     await callback.answer()
 
 
 @dp.callback_query(F.data == "my_info")
-async def cb_my_info(callback: types.CallbackQuery):
+async def cb_my_info(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
     user_id = callback.from_user.id
     async with open_db() as db:
         async with db.execute("SELECT fio, group_code, wishlist, address, zodiac, target_id FROM users WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
 
         if not row:
-            await callback.answer("Вы не зарегистрированы!", show_alert=True)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📝 Начать регистрацию", callback_data="register")],
+                [InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")],
+            ])
+            await safe_edit_or_send(
+                callback,
+                "Вы еще не зарегистрированы. Нажмите кнопку ниже, чтобы заполнить анкету.",
+                reply_markup=kb,
+            )
+            await callback.answer()
             return
 
         text = (
@@ -716,7 +659,10 @@ async def cb_my_info(callback: types.CallbackQuery):
         )
 
         if row[5]:
-            async with db.execute("SELECT fio, wishlist, address FROM users WHERE user_id = ?", (row[5],)) as cur2:
+            async with db.execute(
+                "SELECT fio, wishlist, address FROM users WHERE user_id = ? AND group_code = ?",
+                (row[5], row[1]),
+            ) as cur2:
                 target = await cur2.fetchone()
             if target:
                 text += (
@@ -728,16 +674,153 @@ async def cb_my_info(callback: types.CallbackQuery):
         else:
             text += "\n⏳ <i>Жеребьевка еще не проводилась.</i>"
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Изменить анкету", callback_data="profile_edit")],
+        [InlineKeyboardButton(text="📎 Отправить файл подопечному", callback_data="secret_file_start")],
+        [InlineKeyboardButton(text="🔙 Назад в меню", callback_data="back_main")],
+    ])
     await safe_edit_or_send(callback, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+@dp.callback_query(F.data == "profile_edit")
+async def cb_profile_edit(callback: types.CallbackQuery, state: FSMContext):
+    user = await get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("Сначала зарегистрируйтесь.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(group_code=user[1])
+    await state.set_state(EditProfileStates.waiting_fio)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Отмена", callback_data="back_main")],
+    ])
+    await safe_edit_or_send(
+        callback,
+        "Введите новые <b>Фамилию и Имя</b>:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.message(EditProfileStates.waiting_fio)
+async def process_edit_fio(message: types.Message, state: FSMContext):
+    await state.update_data(fio=message.text.strip())
+    await state.set_state(EditProfileStates.waiting_wishlist)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Отмена", callback_data="back_main")],
+    ])
+    await message.answer("Напишите новый <b>вишлист</b>:", reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(EditProfileStates.waiting_wishlist)
+async def process_edit_wishlist(message: types.Message, state: FSMContext):
+    await state.update_data(wishlist=message.text.strip())
+    await state.set_state(EditProfileStates.waiting_address)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Отмена", callback_data="back_main")],
+    ])
+    await message.answer("Укажите новый <b>адрес пункта выдачи</b>:", reply_markup=kb, parse_mode="HTML")
+
+
+@dp.message(EditProfileStates.waiting_address)
+async def process_edit_address(message: types.Message, state: FSMContext):
+    await state.update_data(address=message.text.strip())
+    await state.set_state(EditProfileStates.waiting_zodiac)
+    await message.answer("Выберите ваш знак зодиака:", reply_markup=zodiac_kb(), parse_mode="HTML")
+
+
+@dp.callback_query(EditProfileStates.waiting_zodiac, F.data.startswith("zodiac_"))
+async def process_edit_zodiac(callback: types.CallbackQuery, state: FSMContext):
+    zodiac = callback.data.split("_", 1)[1]
+    await state.update_data(zodiac=zodiac)
+    await state.set_state(EditProfileStates.waiting_consent)
+    await safe_edit_or_send(
+        callback,
+        f"Вы выбрали знак: <b>{zodiac}</b>\n\nХотите получать <b>ежедневный новогодний гороскоп</b>?",
+        reply_markup=consent_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(EditProfileStates.waiting_consent, F.data.startswith("consent_"))
+async def process_edit_consent(callback: types.CallbackQuery, state: FSMContext):
+    consent = 1 if callback.data == "consent_yes" else 0
+    data = await state.get_data()
+    await save_user(
+        callback.from_user.id,
+        callback.from_user.username or "",
+        data,
+        consent,
+    )
+    await state.clear()
+    await safe_edit_or_send(
+        callback,
+        "✅ <b>Анкета обновлена!</b>",
+        reply_markup=await user_main_menu_kb(callback.from_user.id),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "secret_file_start")
+async def cb_secret_file_start(callback: types.CallbackQuery, state: FSMContext):
+    target_id = await get_user_target_id(callback.from_user.id)
+    if not target_id:
+        await callback.answer("Жеребьевка еще не проведена или подопечный больше не в вашей группе.", show_alert=True)
+        return
+
+    await state.set_state(UserStates.waiting_secret_file)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Отмена", callback_data="back_main")],
+    ])
+    await safe_edit_or_send(
+        callback,
+        "📎 Пришлите файл, фото, видео или аудио — я передам его вашему подопечному анонимно.\n"
+        "Не указывайте свое имя в подписи или самом файле.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.message(UserStates.waiting_secret_file)
+async def process_secret_file(message: types.Message, state: FSMContext):
+    if not any((message.document, message.photo, message.video, message.audio,
+                message.animation, message.voice, message.video_note)):
+        await message.answer("Пришлите файл или медиафайл. Для отмены нажмите кнопку «Отмена».")
+        return
+
+    target_id = await get_user_target_id(message.from_user.id)
+    if not target_id:
+        await state.clear()
+        await message.answer("Не удалось найти вашего подопечного. Отправка отменена.")
+        return
+
+    try:
+        await bot.copy_message(
+            chat_id=target_id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+    except Exception:
+        logging.exception("Не удалось анонимно передать файл от пользователя %s", message.from_user.id)
+        await message.answer("Не удалось передать файл. Попробуйте отправить его еще раз или отмените.")
+        return
+
+    await state.clear()
+    await message.answer("✅ Файл передан подопечному без указания отправителя.")
 
 
 # =====================================================================
 # МЕНЮ СОЗДАТЕЛЯ ОТДЕЛЬНОЙ ГРУППЫ
 # =====================================================================
 @dp.callback_query(F.data == "group_admin_menu")
-async def cb_group_admin_menu(callback: types.CallbackQuery):
+async def cb_group_admin_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
     user_id = callback.from_user.id
     async with open_db() as db:
         async with db.execute("SELECT group_code, pin_code, budget, draw_time, reveal_time FROM groups_meta WHERE creator_id = ?", (user_id,)) as cursor:
@@ -774,12 +857,10 @@ async def cb_g_admin_list(callback: types.CallbackQuery):
         async with db.execute("SELECT user_id, username, fio, target_id FROM users WHERE group_code = ?", (g_code,)) as cursor:
             users = await cursor.fetchall()
 
-    user_map = {u[0]: u[2] for u in users}
     lines = [f"👥 <b>Участники группы <code>{g_code}</code> ({len(users)}):</b>\n"]
-    for i, (uid, uname, fio, tid) in enumerate(users, 1):
+    for i, (_, uname, fio, _) in enumerate(users, 1):
         tag = f"(@{uname})" if uname else ""
-        target_str = f" ➔ дарит: <i>{user_map.get(tid)}</i>" if tid else ""
-        lines.append(f"{i}. <b>{fio}</b> {tag}{target_str}")
+        lines.append(f"{i}. <b>{fio}</b> {tag}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")]])
     await safe_edit_or_send(callback, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
@@ -815,8 +896,7 @@ async def process_g_admin_budget(message: types.Message, state: FSMContext):
         await db.execute("UPDATE groups_meta SET budget = ? WHERE group_code = ?", (new_budget, g_code))
         await db.commit()
 
-    is_creator = await check_is_creator(user_id)
-    await message.answer(f"✅ Бюджет для группы <b>{g_code}</b> успешно обновлен: {new_budget}", reply_markup=main_menu_kb(is_creator), parse_mode="HTML")
+    await message.answer(f"✅ Бюджет для группы <b>{g_code}</b> успешно обновлен: {new_budget}", reply_markup=await user_main_menu_kb(user_id), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "g_admin_timers")
@@ -844,7 +924,15 @@ async def process_g_draw_time(message: types.Message, state: FSMContext):
             await db.commit()
 
     await state.set_state(GroupAdminStates.waiting_reveal_time)
-    await message.answer("Теперь введите дату и время <b>вскрытия карт для вашей группы</b> в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code> (или <code>пропустить</code>):", parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="group_admin_menu")],
+    ])
+    await message.answer(
+        "Теперь введите дату и время <b>вскрытия карт для вашей группы</b> "
+        "в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code> (или <code>пропустить</code>):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.message(GroupAdminStates.waiting_reveal_time)
@@ -859,8 +947,7 @@ async def process_g_reveal_time(message: types.Message, state: FSMContext):
             await db.commit()
 
     await state.clear()
-    is_creator = await check_is_creator(user_id)
-    await message.answer("✅ Персональные таймеры вашей группы успешно сохранены!", reply_markup=main_menu_kb(is_creator))
+    await message.answer("✅ Персональные таймеры вашей группы успешно сохранены!", reply_markup=await user_main_menu_kb(user_id))
 
 
 @dp.callback_query(F.data == "g_admin_broadcast")
@@ -901,8 +988,7 @@ async def process_g_broadcast(message: types.Message, state: FSMContext):
         except Exception as e:
             logging.error(f"Ошибка рассылки группы для {u_id}: {e}")
 
-    is_creator = await check_is_creator(user_id)
-    await message.answer(f"✅ Рассылка по группе завершена! Получили: {success} участников.", reply_markup=main_menu_kb(is_creator))
+    await message.answer(f"✅ Рассылка по группе завершена! Получили: {success} участников.", reply_markup=await user_main_menu_kb(user_id))
 
 
 @dp.callback_query(F.data == "g_admin_draw_now")
@@ -958,7 +1044,7 @@ async def cb_g_admin_delete(callback: types.CallbackQuery):
     await safe_edit_or_send(
         callback,
         f"🗑 Группа <b>{g_code}</b> и ее участники успешно удалены!",
-        reply_markup=main_menu_kb(False),
+        reply_markup=await user_main_menu_kb(user_id),
         parse_mode="HTML"
     )
     await callback.answer()
@@ -977,11 +1063,11 @@ async def cb_admin_enter(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.message(AdminStates.waiting_password)
 async def process_admin_password(message: types.Message, state: FSMContext):
-    if message.text.strip() == ADMIN_PASSWORD:
+    if ADMIN_PASSWORD and message.text.strip() == ADMIN_PASSWORD:
         await state.clear()
         await message.answer("⚙️ <b>Панель создателя бота успешно открыта</b>", reply_markup=admin_kb(), parse_mode="HTML")
     else:
-        await message.answer("❌ <b>Неверный код!</b>", reply_markup=main_menu_kb(await check_is_creator(message.from_user.id)), parse_mode="HTML")
+        await message.answer("❌ <b>Неверный код!</b>", reply_markup=await user_main_menu_kb(message.from_user.id), parse_mode="HTML")
         await state.clear()
 
 
@@ -995,12 +1081,10 @@ async def cb_admin_list(callback: types.CallbackQuery):
         await callback.answer("Пока никто не зарегистрировался.", show_alert=True)
         return
 
-    user_map = {u[0]: u[2] for u in users}
     lines = [f"👥 <b>Всего участников в боте: {len(users)}</b>\n"]
-    for i, (uid, uname, fio, gcode, tid) in enumerate(users, 1):
+    for i, (_, uname, fio, gcode, _) in enumerate(users, 1):
         tag = f"(@{uname})" if uname else ""
-        target_str = f" ➔ дарит: <i>{user_map.get(tid)}</i>" if tid else ""
-        lines.append(f"{i}. <b>{fio}</b> [Группа: <code>{gcode}</code>] {tag}{target_str}")
+        lines.append(f"{i}. <b>{fio}</b> [Группа: <code>{gcode}</code>] {tag}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")]])
     await safe_edit_or_send(callback, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
@@ -1090,7 +1174,15 @@ async def process_draw_time(message: types.Message, state: FSMContext):
         await set_setting("draw_time", val)
         await set_setting("draw_done", "0")
     await state.set_state(AdminStates.waiting_reveal_time)
-    await message.answer("Теперь введите дату и время вскрытия карт в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>:", parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_enter_back")],
+    ])
+    await message.answer(
+        "Теперь введите дату и время вскрытия карт "
+        "в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code> (или напишите <code>пропустить</code>):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.message(AdminStates.waiting_reveal_time)

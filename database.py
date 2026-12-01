@@ -1,6 +1,7 @@
+import os
 import aiosqlite
 
-DB_PATH = "santa.db"
+DB_PATH = os.environ.get("SANTA_DB_PATH", "santa.db")
 
 
 def open_db():
@@ -97,7 +98,11 @@ async def save_user(user_id: int, username: str, data: dict, consent: int):
                 wishlist=excluded.wishlist,
                 address=excluded.address,
                 zodiac=excluded.zodiac,
-                consent_mailing=excluded.consent_mailing
+                consent_mailing=excluded.consent_mailing,
+                target_id=CASE
+                    WHEN users.group_code IS NOT excluded.group_code THEN NULL
+                    ELSE users.target_id
+                END
         """, (
             user_id,
             username,
@@ -119,6 +124,25 @@ async def get_user(user_id: int):
             (user_id,),
         ) as cursor:
             return await cursor.fetchone()
+
+
+async def get_user_target_id(user_id: int):
+    """Вернуть подопечного, только если оба участника все еще в одной группе."""
+    async with open_db() as db:
+        async with db.execute(
+            """
+            SELECT target.user_id
+            FROM users AS santa
+            JOIN users AS target
+              ON target.user_id = santa.target_id
+             AND target.group_code = santa.group_code
+            WHERE santa.user_id = ?
+               AND target.user_id <> santa.user_id
+            """,
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else None
 
 
 async def get_target_info(target_id: int):
