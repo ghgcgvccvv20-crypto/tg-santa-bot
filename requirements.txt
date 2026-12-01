@@ -2,3 +2,4 @@ aiogram==3.13.1
 apscheduler==3.10.4
 aiosqlite==0.20.0
 pydantic-core==2.23.4
+aiohttp==3.10.11
